@@ -23,9 +23,9 @@ actions:
     chroot: true
     command: |
       python3 -m venv /home/gemstone/venv
-      /home/gemstone/venv/bin/pip install --no-cache-dir fastapi uvicorn spidev
+      /home/gemstone/venv/bin/pip install --no-cache-dir fastapi uvicorn spidev pillow
 
   - action: run
     description: Enable hardware test API and HAT pin test services (role chosen by /home/gemstone/master)
     chroot: true
-    command: systemctl enable gemstone-api.service pintest-slave.service pintest-master.service
+    command: systemctl enable gemstone-api.service pintest-slave.service pintest-master.service gem-auto-overlay.service

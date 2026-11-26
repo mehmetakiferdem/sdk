@@ -1,0 +1,14 @@
+[Unit]
+Description=Detect connected camera/DSI panel and update uEnv.txt overlays
+After=local-fs.target systemd-udev-settle.service
+Before=gemstone-api.service display-manager.service getty@tty1.service
+ConditionPathExists=!/etc/gemstone/auto-overlay.disable
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gem-auto-overlay
+RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

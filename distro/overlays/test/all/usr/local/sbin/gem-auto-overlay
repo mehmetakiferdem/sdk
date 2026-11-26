@@ -1,0 +1,216 @@
+#!/bin/bash
+# T3 Foundation Gemstone Project https://t3gemstone.org
+# SPDX-License-Identifier: Apache-2.0
+#
+# gem-auto-overlay: detects the camera(s) and DSI panel connected to a
+# T3-GEM-O1 at boot and keeps the camera/display entries of the
+# "overlays=" line in /boot/uEnv.txt in sync with what is plugged in.
+# Other overlays on the line are left untouched. If the line changes the
+# board is rebooted once so that U-Boot applies the new overlays.
+#
+#   gem-auto-overlay            detect, update uEnv.txt, reboot if needed
+#   gem-auto-overlay --dry-run  only print what would be done
+#   gem-auto-overlay --no-reboot
+#
+# Settings: /etc/gemstone/auto-overlay.conf (see DEFAULTS below).
+# Disable:  touch /etc/gemstone/auto-overlay.disable
+
+set -u
+
+UENV=/boot/uEnv.txt
+OVERLAY_DIR=/boot/overlays
+CONF=/etc/gemstone/auto-overlay.conf
+STATE_DIR=/var/lib/gem-auto-overlay
+P=k3-am67a-t3-gem-o1
+
+# ---- DEFAULTS (override in $CONF) ----
+# Waveshare panels cannot tell their size over I2C, so the panel overlay
+# used when a Waveshare panel is found is configured here
+# (overlay name: ${P}-dsi-${DSI_PANEL}-panel.dtbo).
+DSI_PANEL=waveshare-7inch
+# Maximum consecutive boots that may end in an automatic reboot.
+MAX_REBOOTS=2
+[ -f "$CONF" ] && . "$CONF"
+
+DRY_RUN=0
+NO_REBOOT=0
+for a in "$@"; do
+    case "$a" in
+        --dry-run) DRY_RUN=1 ;;
+        --no-reboot) NO_REBOOT=1 ;;
+        *) echo "usage: $0 [--dry-run] [--no-reboot]" >&2; exit 2 ;;
+    esac
+done
+
+log() { echo "gem-auto-overlay: $*"; }
+
+[ -e /etc/gemstone/auto-overlay.disable ] && { log "disabled"; exit 0; }
+[ -f "$UENV" ] || { log "$UENV not found"; exit 1; }
+
+modprobe i2c-dev 2>/dev/null
+udevadm settle -t 10 2>/dev/null
+
+# i2c bus number of the controller at the given address (e.g. 20020000)
+i2c_bus() {
+    local d
+    for d in /sys/bus/i2c/devices/i2c-*; do
+        if readlink -f "$d/of_node" 2>/dev/null | grep -q "/i2c@$1\$"; then
+            basename "$d" | cut -d- -f2
+            return
+        fi
+    done
+}
+
+# gpiochip name of the controller at the given address (e.g. 4201000)
+gpio_chip() {
+    local d
+    for d in /sys/bus/gpio/devices/gpiochip*; do
+        if readlink -f "$d" | grep -q "/$1\.gpio/"; then
+            basename "$d"
+            return
+        fi
+    done
+}
+
+# Drive a GPIO high for a few seconds in the background (camera power enable).
+# Fails silently if the line is already owned by a driver.
+gpio_pulse() {
+    local chip line
+    chip=$(gpio_chip "$1"); line=$2
+    [ -n "$chip" ] || return
+    if gpioset --version 2>/dev/null | grep -q "v1\."; then
+        gpioset --mode=time --sec=3 "$chip" "$line=1" 2>/dev/null &
+    else
+        gpioset -t 3000,0 -c "$chip" "$line=1" 2>/dev/null &
+    fi
+    sleep 0.3
+}
+
+# Read one register; prints value. Retries because some panel MCUs drop
+# the first transfer after being idle.
+i2c_read8() {
+    local bus=$1 addr=$2 reg=$3 i v
+    for i in 1 2 3; do
+        v=$(i2ctransfer -f -y "$bus" "w1@$addr" "$reg" r1 2>/dev/null) && { echo "$v"; return 0; }
+        sleep 0.1
+    done
+    return 1
+}
+
+# IMX219 chip id (0x0219) at 0x10 on the given bus.
+is_imx219() {
+    local bus=$1 v i
+    [ -n "$bus" ] || return 1
+    # Already probed by the kernel driver (overlay loaded, chip id verified).
+    [ -e "/sys/bus/i2c/devices/$bus-0010/driver" ] && \
+        grep -qs imx219 "/sys/bus/i2c/devices/$bus-0010/name" && return 0
+    for i in 1 2 3; do
+        v=$(i2ctransfer -f -y "$bus" w2@0x10 0x00 0x00 r2 2>/dev/null) && break
+        sleep 0.1
+    done
+    [ "${v:-}" = "0x02 0x19" ]
+}
+
+# Anything answering at the usual camera sensor addresses?
+camera_answers() {
+    local bus=$1 a
+    for a in 0x10 0x0c 0x1a 0x36 0x3c; do
+        i2ctransfer -f -y "$bus" "w1@$a" 0x00 r1 >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Detection
+# ---------------------------------------------------------------------------
+CSI0_BUS=$(i2c_bus 20020000)   # csi0_i2c
+J12_BUS=$(i2c_bus 20000000)    # dsi0_csi1_i2c (shared DSI0 / CSI1 connector)
+
+csi0=""      # overlay for CSI0, "keep" = unknown device, leave as is
+j12=""       # overlay for the shared DSI0/CSI1 connector
+
+# CSI0 camera (power enable: MCU_GPIO0_15)
+if [ -n "$CSI0_BUS" ]; then
+    gpio_pulse 4201000 15
+    if is_imx219 "$CSI0_BUS"; then
+        csi0="$P-csi0-imx219.dtbo"
+    elif camera_answers "$CSI0_BUS"; then
+        csi0="keep"
+    fi
+fi
+
+# DSI panel or CSI1 camera on J12
+if [ -n "$J12_BUS" ]; then
+    if id=$(i2c_read8 "$J12_BUS" 0x45 0x80); then
+        case "$id" in
+            0xde|0xc3) j12="$P-dsi-rpi-7inch-panel.dtbo" ;;   # RPi 7" (ATTINY)
+            *)         j12="$P-dsi-$DSI_PANEL-panel.dtbo" ;;  # Waveshare MCU
+        esac
+        log "DSI panel MCU found (id $id)"
+    else
+        gpio_pulse 600000 72          # CSI1 power enable: GPIO0_72
+        if is_imx219 "$J12_BUS"; then
+            j12="$P-csi1-imx219.dtbo"
+        elif camera_answers "$J12_BUS"; then
+            j12="keep"
+        fi
+    fi
+fi
+wait 2>/dev/null
+
+log "CSI0: ${csi0:-none}  J12 (DSI0/CSI1): ${j12:-none}"
+
+# ---------------------------------------------------------------------------
+# Build the new overlays= line
+# ---------------------------------------------------------------------------
+current=$(sed -n 's/^overlays=//p' "$UENV" | head -1)
+new=()
+for o in $current; do
+    case "$o" in
+        $P-csi0-*) [ "$csi0" = keep ] && new+=("$o") ;;
+        $P-csi1-*|$P-dsi-*) [ "$j12" = keep ] && new+=("$o") ;;
+        *) new+=("$o") ;;
+    esac
+done
+for o in "$csi0" "$j12"; do
+    [ -n "$o" ] && [ "$o" != keep ] || continue
+    if [ -f "$OVERLAY_DIR/$o" ]; then
+        new+=("$o")
+    else
+        log "WARNING: $OVERLAY_DIR/$o not found, not added"
+    fi
+done
+newline="${new[*]}"
+
+if [ "$newline" = "$current" ]; then
+    log "uEnv.txt up to date"
+    [ "$DRY_RUN" = 0 ] && rm -f "$STATE_DIR/reboots"
+    exit 0
+fi
+
+log "overlays: '$current' -> '$newline'"
+[ "$DRY_RUN" = 1 ] && exit 0
+
+cp -p "$UENV" "$UENV.auto-bak"
+if grep -q '^overlays=' "$UENV"; then
+    sed -i "s|^overlays=.*|overlays=$newline|" "$UENV"
+else
+    sed -i "1i overlays=$newline" "$UENV"
+fi
+sync
+
+mkdir -p "$STATE_DIR"
+# The counter only survives reboots this script triggered: it is consumed here
+# and rewritten just before our own reboot. Any boot that did not come from us
+# (power cycle, manual reboot after swapping a camera/panel) starts again at 0.
+n=$(cat "$STATE_DIR/reboots" 2>/dev/null || echo 0)
+rm -f "$STATE_DIR/reboots"
+if [ "$NO_REBOOT" = 1 ]; then
+    log "uEnv.txt updated, reboot to apply"
+elif [ "$n" -ge "$MAX_REBOOTS" ]; then
+    log "uEnv.txt updated but not rebooting ($n automatic reboots in a row)"
+else
+    echo $((n + 1)) > "$STATE_DIR/reboots"
+    log "rebooting to apply new overlays"
+    systemctl --no-block reboot
+fi

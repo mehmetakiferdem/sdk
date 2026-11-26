@@ -50,6 +50,182 @@ def strip_ansi(text):
     return ANSI_ESCAPE_RE.sub("", text or "")
 
 
+# --- Camera snapshots -------------------------------------------------------
+# The test image has no GStreamer/ISP, so frames are captured raw (8-bit RGGB
+# Bayer) with v4l2-ctl and converted here: half-resolution demosaic (one RGB
+# pixel per 2x2 Bayer cell) with gray-world white balance and auto brightness.
+# Written as JPEG if Pillow is available, otherwise as PNG (browsers detect the
+# format from the data, so the .jpg URLs the suite expects still display).
+CAMERA_DEVICE = "/dev/video-imx219-cam0"
+CAMERA_RAW_WIDTH = 1920
+CAMERA_RAW_HEIGHT = 1080
+CAMERA_IMAGE_COUNT = 6
+CAMERA_SKIP_FRAMES = 10   # let the sensor settle before saving frames
+CAMERA_BLACK_LEVEL = 16   # IMX219 black level (64 at 10 bit -> 16 at 8 bit)
+
+
+def _gain_lut(mean, target):
+    """Byte translation table: subtract the black level, then scale the
+    channel so its mean hits target."""
+    m = mean - CAMERA_BLACK_LEVEL
+    k = target / m if m > 0 else 1.0
+    return bytes(min(255, max(0, int((i - CAMERA_BLACK_LEVEL) * k))) for i in range(256))
+
+
+def bayer_rggb_to_rgb(raw, width, height):
+    """Half-resolution RGGB demosaic. Returns (w, h, rgb bytes)."""
+    w, h = width // 2, height // 2
+    r_rows, g_rows, b_rows = [], [], []
+    for y in range(h):
+        even = raw[(2 * y) * width:(2 * y + 1) * width]
+        odd = raw[(2 * y + 1) * width:(2 * y + 2) * width]
+        r_rows.append(even[0::2])
+        g_rows.append(even[1::2])
+        b_rows.append(odd[1::2])
+    r, g, b = b"".join(r_rows), b"".join(g_rows), b"".join(b_rows)
+
+    # Gray-world white balance + brightness: every channel mean -> 110
+    n = len(r) or 1
+    r = r.translate(_gain_lut(sum(r) / n, 110))
+    g = g.translate(_gain_lut(sum(g) / n, 110))
+    b = b.translate(_gain_lut(sum(b) / n, 110))
+
+    rgb = bytearray(3 * w * h)
+    rgb[0::3], rgb[1::3], rgb[2::3] = r, g, b
+    return w, h, bytes(rgb)
+
+
+def _encode_png(width, height, rgb):
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    stride = 3 * width
+    scanlines = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(scanlines, 6))
+            + chunk(b"IEND", b""))
+
+
+def save_rgb_image(path, width, height, rgb):
+    """Saves RGB data as JPEG (Pillow) or PNG (fallback)."""
+    try:
+        from PIL import Image
+        Image.frombytes("RGB", (width, height), rgb).save(path, "JPEG", quality=85)
+    except ImportError:
+        with open(path, "wb") as f:
+            f.write(_encode_png(width, height, rgb))
+
+
+# CSI receiver (ticsi2rx) address -> board connector
+CSI_CONNECTORS = {"30102000": "CSI0", "30122000": "CSI1"}
+
+
+def camera_connector(device):
+    """Board connector (CSI0 / CSI1) a /dev/video-imx219-camN node belongs to,
+    read from the sysfs parent of the video node."""
+    try:
+        node = os.path.basename(os.path.realpath(device))
+        parent = os.path.realpath(f"/sys/class/video4linux/{node}/device")
+    except OSError:
+        return None
+    for address, connector in CSI_CONNECTORS.items():
+        if f"/{address}.ticsi2rx" in parent:
+            return connector
+    return None
+
+
+def capture_camera_images(count=CAMERA_IMAGE_COUNT):
+    """Captures images from every IMX219 set up by gem-camera-setup
+    (/dev/video-imx219-cam*). The `count` images are split between the
+    cameras and saved as imx219-image-<i>.jpg.
+
+    Returns (frames_received, image_urls, error_message, cameras).
+    error_message is set if any camera delivered no frame; cameras lists
+    {connector, device, frames, image_urls} per camera.
+    """
+    for path in glob.glob(CAMERA_LEFTOVER_GLOB):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    devices = sorted(glob.glob("/dev/video-imx219-cam*")) or [CAMERA_DEVICE]
+    per_camera = max(1, -(-count // len(devices)))   # ceil(count / cameras)
+
+    total, urls, errors, cameras = 0, [], [], []
+    for device in devices:
+        frames, images = _capture_from(device, per_camera, len(urls))
+        connector = camera_connector(device)
+        cameras.append({
+            "connector": connector,
+            "device": device,
+            "frames": frames,
+            "image_urls": images,
+        })
+        total += frames
+        urls += images
+        if frames == 0:
+            errors.append(f"{connector or os.path.basename(device)}: no frame received "
+                          "(sensor detected, CSI stream empty)")
+    return total, urls, ("; ".join(errors) or None), cameras
+
+
+def connector_status(cameras):
+    """PASSED / FAILED / NOT_CONNECTED for every CSI connector."""
+    status = {name: "NOT_CONNECTED" for name in CSI_CONNECTORS.values()}
+    for cam in cameras:
+        if cam["connector"] in status:
+            ok = cam["frames"] > 0
+            if status[cam["connector"]] != "PASSED":
+                status[cam["connector"]] = "PASSED" if ok else "FAILED"
+    return status
+
+
+def _capture_from(device, count, first_index):
+    """Captures `count` raw frames from one camera and saves them starting at
+    imx219-image-<first_index>.jpg. Returns (frames, image_urls)."""
+    frame_size = CAMERA_RAW_WIDTH * CAMERA_RAW_HEIGHT
+    raw_path = os.path.join(CAMERA_OUTPUT_DIR, "capture.raw")
+    cmd = [
+        "v4l2-ctl", "-d", device,
+        f"--set-fmt-video=width={CAMERA_RAW_WIDTH},height={CAMERA_RAW_HEIGHT},pixelformat=RGGB",
+        "--stream-mmap",
+        f"--stream-skip={CAMERA_SKIP_FRAMES}",
+        f"--stream-count={count}",
+        f"--stream-to={raw_path}",
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    except subprocess.TimeoutExpired:
+        pass  # whatever was written before the timeout is still checked below
+
+    try:
+        with open(raw_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        data = b""
+    finally:
+        try:
+            os.remove(raw_path)
+        except OSError:
+            pass
+
+    frames = len(data) // frame_size
+    urls = []
+    for i in range(frames):
+        raw = data[i * frame_size:(i + 1) * frame_size]
+        w, h, rgb = bayer_rggb_to_rgb(raw, CAMERA_RAW_WIDTH, CAMERA_RAW_HEIGHT)
+        n = first_index + i
+        save_rgb_image(os.path.join(CAMERA_OUTPUT_DIR, f"imx219-image-{n}.jpg"), w, h, rgb)
+        urls.append(f"/images/imx219-image-{n}.jpg")
+    return frames, urls
+
+
 BAROMETER_SENSOR = {
     "name": "LPS22DFTR",
     "type": "Barometer / Pressure Sensor",
@@ -1138,18 +1314,27 @@ def trigger_camera_test():
         output = strip_ansi(process.stdout).strip()
         error_output = strip_ansi(process.stderr).strip()
 
-        set_green('0')
-
         detected_cameras = [
             line.strip() for line in output.splitlines() if "detected" in line
         ]
         detected = process.returncode == 0 and bool(detected_cameras)
 
+        # A detected sensor is not enough: the CSI link must deliver frames.
+        frames, image_urls, capture_error, cameras = 0, [], None, []
         if detected:
+            frames, image_urls, capture_error, cameras = capture_camera_images()
+
+        set_green('0')
+
+        passed = detected and frames > 0 and capture_error is None
+
+        if passed:
             message = (
                 f"Camera test passed. gem-camera-setup detected "
-                f"{len(detected_cameras)} camera(s)."
+                f"{len(detected_cameras)} camera(s), {frames} image(s) captured."
             )
+        elif detected:
+            message = f"Camera test failed. {capture_error}"
         elif process.returncode != 0:
             message = (
                 f"Camera test failed. gem-camera-setup exited with code "
@@ -1162,13 +1347,19 @@ def trigger_camera_test():
             )
 
         return {
-            "status": "success" if detected else "error",
-            "camera_status": "PASSED" if detected else "FAILED",
+            "status": "success" if passed else "error",
+            "camera_status": "PASSED" if passed else "FAILED",
             "message": message,
             "command": " ".join(CAMERA_SETUP_CMD),
             "returncode": process.returncode,
             "setup_output": output,
             "detected_cameras": detected_cameras,
+            "frames_captured": frames,
+            "image_urls": image_urls,
+            # Per connector result, so CSI0 and CSI1 can be judged separately
+            # with a single camera moved between the connectors.
+            "cameras": cameras,
+            "connectors": connector_status(cameras),
             "stderr": error_output,
         }
 
