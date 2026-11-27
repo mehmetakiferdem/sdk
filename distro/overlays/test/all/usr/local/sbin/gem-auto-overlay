@@ -184,7 +184,9 @@ newline="${new[*]}"
 
 if [ "$newline" = "$current" ]; then
     log "uEnv.txt up to date"
-    [ "$DRY_RUN" = 0 ] && rm -f "$STATE_DIR/reboots"
+    # sync: the root fs is btrfs; a power cut before the next commit would
+    # bring a stale counter back and block the next real update.
+    [ "$DRY_RUN" = 0 ] && { rm -f "$STATE_DIR/reboots"; sync; }
     exit 0
 fi
 
@@ -205,12 +207,14 @@ mkdir -p "$STATE_DIR"
 # (power cycle, manual reboot after swapping a camera/panel) starts again at 0.
 n=$(cat "$STATE_DIR/reboots" 2>/dev/null || echo 0)
 rm -f "$STATE_DIR/reboots"
+sync
 if [ "$NO_REBOOT" = 1 ]; then
     log "uEnv.txt updated, reboot to apply"
 elif [ "$n" -ge "$MAX_REBOOTS" ]; then
     log "uEnv.txt updated but not rebooting ($n automatic reboots in a row)"
 else
     echo $((n + 1)) > "$STATE_DIR/reboots"
+    sync
     log "rebooting to apply new overlays"
     systemctl --no-block reboot
 fi
