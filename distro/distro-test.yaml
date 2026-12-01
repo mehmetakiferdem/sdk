@@ -26,6 +26,16 @@ actions:
       /home/gemstone/venv/bin/pip install --no-cache-dir fastapi uvicorn spidev pillow
 
   - action: run
+    description: Enable PCIe Gen2 link speed so the M.2 test finds the card
+    chroot: true
+    command: |
+      O=k3-am67a-t3-gem-o1-pcie-link-speed-2.dtbo
+      if [ -f /boot/overlays/$O ] && ! grep -q "^overlays=.*$O" /boot/uEnv.txt; then
+          sed -i "s|^overlays=.*|& $O|" /boot/uEnv.txt
+      fi
+      grep ^overlays= /boot/uEnv.txt
+
+  - action: run
     description: Enable hardware test API and HAT pin test services (role chosen by /home/gemstone/master)
     chroot: true
     command: systemctl enable gemstone-api.service pintest-slave.service pintest-master.service gem-auto-overlay.service
